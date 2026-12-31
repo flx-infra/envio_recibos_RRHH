@@ -38,6 +38,7 @@ services:
     environment:
       TZ: ${TZ:-America/Argentina/Buenos_Aires}
       NODE_ENV: production
+      PORT: 4000
 
       # Dentro del contenedor las bases van al volumen "db", los PDF al volumen "pdf"
       # y las copias de las bases (EER-42) al volumen "backup".
