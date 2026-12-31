@@ -1,0 +1,121 @@
+version: '3.8'
+
+# Stack de producción para la infra 0.98 (10.250.0.98): se despliega con Swarm desde Portainer.
+# Para levantar en local seguir usando docker-compose.yml (docker compose up -d --build).
+#
+# - Sin `build` ni `restart` (Swarm los ignora): la imagen se construye y se sube antes al registry,
+#   y el reinicio lo gobierna `deploy.restart_policy`.
+# - Este archivo está en el repo que lee Portainer: acá no va ninguna clave.
+#   Las claves son secrets de Swarm (Portainer → Secrets), creados antes del primer despliegue:
+#     envios_rrhh_jwt_secret       firma los JWT de sesión (obligatorio)
+#     envios_rrhh_encryption_key   cifra las API keys de SendGrid guardadas en la base
+#     envios_rrhh_admin_password   contraseña del administrador inicial
+#   El resto de las variables, que no son secretas, se cargan en Portainer (Environment variables del stack).
+# - Una sola réplica, siempre en el mismo nodo (${NODE}): las bases SQLite y los PDF están en
+#   volúmenes locales de ese nodo.
+
+services:
+  app:
+    image: fabreguesm/envios-mail-rrhh:1.0.0
+    # El server lee las claves de variables de entorno: se cargan desde los secrets
+    # (/run/secrets/...) al arrancar, así no figuran en el stack ni en docker inspect.
+    command:
+      - sh
+      - -c
+      - >-
+        export
+        JWT_SECRET="$$(cat /run/secrets/jwt_secret)"
+        ENCRYPTION_KEY="$$(cat /run/secrets/encryption_key)"
+        ADMIN_PASSWORD="$$(cat /run/secrets/admin_password)"
+        && exec node index.js
+    secrets:
+      - source: envios_rrhh_jwt_secret
+        target: jwt_secret
+      - source: envios_rrhh_encryption_key
+        target: encryption_key
+      - source: envios_rrhh_admin_password
+        target: admin_password
+    environment:
+      TZ: ${TZ:-America/Argentina/Buenos_Aires}
+      NODE_ENV: production
+      PORT: 4000
+
+      # Dentro del contenedor las bases van al volumen "db", los PDF al volumen "pdf"
+      # y las copias de las bases (EER-42) al volumen "backup".
+      DB_DIR: /data/db
+      PDF_BASE_DIR: /data/pdf
+      BACKUP_DIR: /data/backup
+
+      # Usuario del administrador inicial: se crea solo si no hay usuarios, con la
+      # contraseña del secret envios_rrhh_admin_password. Después ese secret ya no se usa.
+      ADMIN_USER: ${ADMIN_USER:-admin}
+
+      # El front lo sirve este mismo contenedor: no hace falta CORS.
+      CORS_ORIGIN: ""
+
+      # Dirección del panel con la que se arma el link "Confirmo recepción" de cada recibo.
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+
+      # Sin proxy delante: no se confía en X-Forwarded-For.
+      TRUST_PROXY: ${TRUST_PROXY:-}
+
+      # Valores iniciales de cada empresa y límites (ver server/.env.example).
+      BACKUP_DIAS: ${BACKUP_DIAS:-30}
+      PDF_MAX_MB: ${PDF_MAX_MB:-10}
+      CONFIRMACION_DIAS_VALIDEZ: ${CONFIRMACION_DIAS_VALIDEZ:-60}
+      SEGUIMIENTO_DIAS_SIN_CONFIRMAR: ${SEGUIMIENTO_DIAS_SIN_CONFIRMAR:-7}
+      BORRADO_PDF_DIAS: ${BORRADO_PDF_DIAS:-30}
+    ports:
+      # Modo host: se publica solo en el nodo donde corre y el server ve la IP real del cliente
+      # (con la ingress mesh de Swarm vería la IP interna y los rate limit contarían a todos como uno).
+      - target: 4000
+        published: ${PUERTO:-4000}
+        protocol: tcp
+        mode: host
+    volumes:
+      # Bases SQLite: configuración, usuarios y registro de envíos.
+      - db:/data/db
+      # PDF de cada empresa: empresa-<id>/pendientes y empresa-<id>/enviados/<MM-YYYY>.
+      - pdf:/data/pdf
+      # EER-42: copias diarias de las bases (scripts/backup.js, lo corre un cron del nodo).
+      # Tienen datos personales: copiarlas fuera del servidor con acceso restringido (ver README).
+      - backup:/data/backup
+    # El healthcheck (GET /api/health) viene en la imagen (Dockerfile).
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - ${NODE}
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 128M
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+    logging:
+      driver: loki
+      options:
+        loki-url: ${LOKI_URL}
+        loki-batch-size: "100"
+        loki-retries: "2"
+        loki-max-backoff: "1s"
+        loki-timeout: "5s"
+        max-size: "50m"
+        max-file: "3"
+
+secrets:
+  envios_rrhh_jwt_secret:
+    external: true
+  envios_rrhh_encryption_key:
+    external: true
+  envios_rrhh_admin_password:
+    external: true
+
+volumes:
+  db:
+    name: envios-rrhh-db
+  pdf:
+    name: envios-rrhh-pdf
+  backup:
+    name: envios-rrhh-backup
